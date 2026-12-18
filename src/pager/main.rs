@@ -52,6 +52,30 @@ mod main {
 }
 
 
+fn read_input_line<R: std::io::Read>(
+    bytes: &mut std::io::Bytes<R>,
+    ln: &mut Vec<u8>,
+) -> Option<std::io::Result<()>> {
+    ln.clear();
+    for b in bytes.by_ref() {
+        match b {
+            Err(e) => return Some(Err(e)),
+            Ok(eol @ b'\n') => {
+                ln.push(eol);
+                return Some(Ok(()));
+            }
+            Ok(b) => ln.push(b),
+        }
+    }
+
+    if ln.is_empty() {
+        None
+    } else {
+        Some(Ok(()))
+    }
+}
+
+
 async fn validate_files(mut env_ctx: context::Env) {
     log::info!(target: "context", "{env_ctx:#?}");
 
@@ -611,7 +635,7 @@ mod neovim_api_usage {
 }
 
 mod output_buffer_usage {
-    use super::{NeovimConnection, NeovimBuffer, context::Output};
+    use super::{read_input_line, NeovimConnection, NeovimBuffer, context::Output};
     use connection::NotificationFromNeovim;
     use std::io::{Read, Write};
 
@@ -825,35 +849,25 @@ mod output_buffer_usage {
 
             // Then copy the rest of lines from stdin into buffer pty
             let mut ln = Vec::with_capacity(2048);
-            for b in std::io::stdin().bytes() {
+            let mut bytes = std::io::stdin().bytes();
+            while let Some(line) = read_input_line(&mut bytes, &mut ln) {
+                if let Err(e) = line {
+                    log::warn!(
+                        target: "output",
+                        "Error reading line from stdin: {e}"
+                    );
 
-                match b {
-                    Err(e) => {
-                        log::warn!(
-                            target: "output",
-                            "Error reading line from stdin: {e}"
-                        );
+                    break;
+                }
 
-                        break;
-                    }
+                self.display_line(&ln)
+                    .await
+                    .expect("Cannot write next line");
 
-                    Ok(eol @ b'\n') => {
-                        ln.push(eol);
-
-                        self.display_line(&ln)
-                            .await
-                            .expect("Cannot write next line");
-
-                        ln.clear();
-
-                        if self.outp_ctx
-                            .should_pagerize(self.pagerize_lines_displayed)
-                        {
-                            self.pagerize_output();
-                        }
-                    }
-
-                    Ok(b) => ln.push(b)
+                if self.outp_ctx
+                    .should_pagerize(self.pagerize_lines_displayed)
+                {
+                    self.pagerize_output();
                 }
             }
 
@@ -908,41 +922,30 @@ mod output_buffer_usage {
 
             // Then copy the rest of lines from stdin into buffer pty
             let mut ln = Vec::with_capacity(2048);
-            for b in std::io::stdin().bytes() {
+            let mut bytes = std::io::stdin().bytes();
+            while let Some(line) = read_input_line(&mut bytes, &mut ln) {
+                if let Err(e) = line {
+                    log::warn!(
+                        target: "output",
+                        "Error reading queried line from stdin: {e}"
+                    );
 
-                match b {
-                    Err(e) => {
-                        log::warn!(
-                            target: "output",
-                            "Error reading queried line from stdin: {e}"
-                        );
-
-                        break;
-                    }
-
-                    Ok(eol @ b'\n') => {
-                        ln.push(eol);
-
-                        self.display_line(&ln)
-                            .await
-                            .expect("Cannot write next line");
-
-                        state.line_has_been_sent();
-                        self.exchange_query_messages(&mut state)
-                            .await;
-
-                        ln.clear();
-
-                        if self.outp_ctx
-                            .should_pagerize(self.pagerize_lines_displayed)
-                        {
-                            self.pagerize_output();
-                        }
-                    }
-
-                    Ok(b) => ln.push(b)
+                    break;
                 }
 
+                self.display_line(&ln)
+                    .await
+                    .expect("Cannot write next line");
+
+                state.line_has_been_sent();
+                self.exchange_query_messages(&mut state)
+                    .await;
+
+                if self.outp_ctx
+                    .should_pagerize(self.pagerize_lines_displayed)
+                {
+                    self.pagerize_output();
+                }
             }
 
             log::trace!(target: "output", "got EOF");
@@ -1206,5 +1209,64 @@ mod output_buffer_usage {
         fn how_many_lines_was_sent(&self) -> usize {
             self.expect - self.remain
         }
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::read_input_line;
+    use std::io::Read;
+
+    fn read_all_lines(input: &[u8]) -> Vec<Vec<u8>> {
+        let mut bytes = std::io::Cursor::new(input).bytes();
+        let mut ln = Vec::new();
+        let mut lines = Vec::new();
+
+        while let Some(line) = read_input_line(&mut bytes, &mut ln) {
+            line.expect("cannot read line");
+            lines.push(ln.clone());
+        }
+
+        lines
+    }
+
+    #[test]
+    fn read_input_line_preserves_final_unterminated_line_at_eof() {
+        assert_eq!(
+            read_all_lines(b"first\nfinal"),
+            vec![b"first\n".to_vec(), b"final".to_vec()]
+        );
+    }
+
+    #[test]
+    fn read_input_line_preserves_final_unterminated_ansi_line_at_eof() {
+        let input = b"\x1b[31mfirst\x1b[0m\n\x1b[32mfinal\x1b[0m";
+
+        assert_eq!(
+            read_all_lines(input),
+            vec![
+                b"\x1b[31mfirst\x1b[0m\n".to_vec(),
+                b"\x1b[32mfinal\x1b[0m".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_input_line_preserves_trailing_newline_without_extra_empty_line() {
+        let input = b"\x1b[31mfirst\x1b[0m\n\x1b[32mfinal\x1b[0m\n";
+
+        assert_eq!(
+            read_all_lines(input),
+            vec![
+                b"\x1b[31mfirst\x1b[0m\n".to_vec(),
+                b"\x1b[32mfinal\x1b[0m\n".to_vec(),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_input_line_returns_no_lines_for_empty_input() {
+        assert_eq!(read_all_lines(b""), Vec::<Vec<u8>>::new());
     }
 }
